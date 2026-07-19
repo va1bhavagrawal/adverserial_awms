@@ -1,4 +1,5 @@
 import os
+import os.path as osp 
 import torch
 import imageio
 import numpy as np
@@ -9,7 +10,6 @@ from utils import (
     move_to_device,
 )
 from torchvision import utils
-
 
 class PlanEvaluator:  # evaluator for planning
     def __init__(
@@ -83,7 +83,7 @@ class PlanEvaluator:  # evaluator for planning
         return result
 
     def eval_actions(
-        self, actions, action_len=None, filename="output", save_video=False
+        self, actions, action_len=None, filename="output", save_video=False, opt_step=None
     ):
         """
         actions: detached torch tensors on cuda
@@ -118,6 +118,60 @@ class PlanEvaluator:  # evaluator for planning
         e_final_state = self._get_traj_last(e_states, action_len * self.frameskip + 1)[
             :, 0
         ]  # reduce dim back
+
+        # Save specific states for offline analysis if requested
+        from planning.grasp import SAVE_STATE_INDEX, SAVE_OPT_STEP, PKL_SAVE_HOME
+        print(f"entered eval_actions with {SAVE_STATE_INDEX = }, {SAVE_OPT_STEP = }, {PKL_SAVE_HOME = }, {opt_step = }") 
+        if SAVE_STATE_INDEX is not None and (SAVE_OPT_STEP is None or opt_step == SAVE_OPT_STEP):
+            print(f"saving if condition is met") 
+            with torch.no_grad():
+                transformed_obs = move_to_device(self.preprocessor.transform_obs(e_obses), self.device)
+                z_obs = self.wm.encode_obs(transformed_obs)
+                visual_embs = z_obs["visual"]
+
+            goal_H = actions.shape[1]
+            for b in range(actions.shape[0]):
+                if isinstance(self.seed, (list, tuple, np.ndarray)):
+                    seed_val = self.seed[b]
+                else:
+                    seed_val = self.seed
+
+                env_step_idx = SAVE_STATE_INDEX * self.frameskip
+                print(f"{SAVE_STATE_INDEX = }, {env_step_idx = }, {visual_embs.shape = }")
+                if env_step_idx < visual_embs.shape[1]: 
+                    print(f"saving the state at this optimization step!")
+                else: 
+                    print(f"not saving the state!")
+                if 0 <= env_step_idx < visual_embs.shape[1]:
+                    dino_embedding = visual_embs[b, env_step_idx].cpu().numpy()
+                    action_1 = exec_actions[b, env_step_idx] if env_step_idx < exec_actions.shape[1] else None
+                    action_2 = exec_actions[b, env_step_idx + 1] if env_step_idx + 1 < exec_actions.shape[1] else None
+
+                    # Extract full normalized sequences for 100% accurate simulation
+                    proprio_seq = transformed_obs["proprio"][b].cpu().numpy() if "proprio" in transformed_obs else None
+                    actions_normalized_seq = actions[b].cpu().numpy()
+
+                    import pickle
+                    pkl_data = {
+                        "dino_embedding": dino_embedding,
+                        "next_action": action_1,
+                        "next_next_action": action_2,
+                        "actions": [action_1, action_2],
+                        "proprio_normalized": proprio_seq,
+                        "actions_normalized": actions_normalized_seq,
+                        "model_name": getattr(self, "model_name", None),
+                        "model_epoch": getattr(self, "model_epoch", None),
+                        "ckpt_base_path": getattr(self, "ckpt_base_path", None),
+                        "state_index": SAVE_STATE_INDEX,
+                    }
+                    if opt_step is not None:
+                        pkl_filename = f"{seed_val}_{goal_H}_{SAVE_STATE_INDEX}_opt_{opt_step}.pkl"
+                    else:
+                        pkl_filename = f"{seed_val}_{goal_H}_{SAVE_STATE_INDEX}.pkl"
+                    pkl_path = osp.join(PKL_SAVE_HOME, pkl_filename) 
+                    with open(pkl_path, "wb") as f:
+                        pickle.dump(pkl_data, f)
+                    print(f"Saved state {SAVE_STATE_INDEX} to pickle file: {pkl_filename}")
 
         # compute eval metrics
         logs, successes = self._compute_rollout_metrics(

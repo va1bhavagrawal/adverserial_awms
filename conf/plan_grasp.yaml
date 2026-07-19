@@ -5,9 +5,9 @@ defaults:
 
 hydra:
   run:
-    dir: plan_outputs/${now:%Y%m%d%H%M%S}_${replace_slash:${model_name}}_gH${goal_H}
+    dir: plan_outputs/${resolve_run_dir:${seed},${run_name},${now:%Y%m%d%H%M%S}_${replace_slash:${model_name}}_gH${goal_H}}
   sweep:
-    dir: plan_outputs/${now:%Y%m%d%H%M%S}_${replace_slash:${model_name}}_gH${goal_H}
+    dir: plan_outputs/${resolve_run_dir:${seed},${run_name},${now:%Y%m%d%H%M%S}_${replace_slash:${model_name}}_gH${goal_H}}
     subdir: ${hydra.job.num}
   launcher:
     submitit_folder: ${hydra.sweep.dir}/.submitit/%j
@@ -27,6 +27,7 @@ hydra:
 ckpt_base_path: ${oc.env:CKPT_BASE_PATH,.}
 model_name: null
 model_epoch: latest
+run_name: null
 
 seed: 99
 planner_seed: null  # separate seed for planner initialization (defaults to seed if null)
@@ -37,6 +38,8 @@ n_plot_samples: 10
 
 debug_dset_init: False
 save_images: False  # set to False to disable all image-based logging (PNGs, videos, GIFs)
+push_trajectory_path: /home/vaibhav/awms/grasp/plan_outputs/99_success/optimized_trajectory.pkl
+push_weight: 1.0
 
 objective:
   _target_: planning.objectives.create_objective_fn

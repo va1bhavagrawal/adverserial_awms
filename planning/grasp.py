@@ -23,6 +23,11 @@ import wandb
 
 import os
 
+# Global variables for saving specific states during trajectory execution
+SAVE_STATE_INDEX = 3 
+SAVE_OPT_STEP = 990 
+PKL_SAVE_HOME = "/home/vaibhav/awms/grasp"
+
 # Mixed precision imports
 try:
     from torch.cuda.amp import autocast, GradScaler
@@ -118,6 +123,8 @@ class GRASPPlanner(BasePlanner):
         gamma_decay=0.9,  # decay factor for dynamics loss time weighting
         enable_state_gradient=False,  # if True, don't detach state in rollout and skip extra dynamics loss
         action_clamp=0.0,  # clamp value for actions; 0 means no clamping
+        push_trajectory_path=None,
+        push_weight=1.0,
         **kwargs,
     ):
         super().__init__(
@@ -130,6 +137,14 @@ class GRASPPlanner(BasePlanner):
             log_filename,
         )
         self.horizon = horizon
+        self.push_trajectory_path = push_trajectory_path
+        self.push_weight = push_weight
+        self.push_trajectory = None
+        if self.push_trajectory_path is not None:
+            import pickle
+            with open(self.push_trajectory_path, "rb") as f:
+                self.push_trajectory = pickle.load(f)
+            self.push_trajectory = torch.tensor(self.push_trajectory, dtype=torch.float32, device=self.device)
         # Default num_virtual_states to horizon - 1 if not specified
         self.num_virtual_states = num_virtual_states
         self.visualize_states = visualize_states
@@ -976,8 +991,7 @@ class GRASPPlanner(BasePlanner):
         # Total loss, dimension regularized
         total_loss = (goal_loss + dynamics_loss + action_mag_loss + action_smooth_loss + state_uniform_loss + lagrangian)
 
-
-        return {
+        loss_dict = {
             "loss": total_loss,
             "goal_loss": goal_loss,
             "dynamics_loss": dynamics_loss,
@@ -988,6 +1002,22 @@ class GRASPPlanner(BasePlanner):
             "lagrangian": lagrangian,
             "total_loss_plot": total_loss,
         }
+
+        if self.push_trajectory is not None:
+            target_actions = self.push_trajectory.to(device=actions.device, dtype=actions.dtype)
+            if target_actions.ndim == 2:
+                target_actions = target_actions.unsqueeze(0)
+            if actions.shape[0] != target_actions.shape[0]:
+                target_actions = target_actions[0:1]
+            
+            trajectory_push_loss = (actions - target_actions).pow(2).mean()
+            loss_dict["trajectory_push_loss"] = trajectory_push_loss
+            print(f"applying push loss with {self.push_weight = }")
+            total_loss = total_loss - self.push_weight * trajectory_push_loss
+            loss_dict["loss"] = total_loss
+            loss_dict["total_loss_plot"] = total_loss
+
+        return loss_dict
 
     def plan(self, obs_0, obs_g, actions=None):
         """Optimize a sequence of actions and latent states between start and goal.
@@ -1007,10 +1037,33 @@ class GRASPPlanner(BasePlanner):
         self.num_virtual_states = self.num_virtual_states if self.num_virtual_states != 'all' else self.horizon - 1
 
         trans_obs_0, z_obs_0, trans_obs_g, z_obs_g = self.preprocess_start_goal(obs_0, obs_g, encode_to_vector=True)
+        # Initialize lists for metric history tracking
+        metrics_history = {
+            "step": [],
+            "loss": [],
+            "dynamics_loss": [],
+            "dynamics_loss_last": [],
+            "trajectory_push_loss": [],
+            "z_state_grad_norm": [],
+            "actions_grad_norm": [],
+            "per_action_grad_norms": [],
+            "gd_loss": [],
+            "mean_visual_dist": [],
+            "mean_state_dist": [],
+            "mean_proprio_dist": [],
+            "mean_imagined_visual_dist": [],
+            "mean_imagined_proprio_dist": [],
+            "mean_div_visual_emb": [],
+            "mean_div_proprio_emb": [],
+        }
+        checkpoints_history = []
+        print(f"start state {z_obs_0.shape = }")
+        print(f"goal state {z_obs_g.shape = }")
 
         # Track original batch size before parallel expansion
         n_evals_original = z_obs_0.shape[0]
         n_parallel = self.num_parallel_trajectories
+        print(f"number of parallel trajectories, {n_parallel = }")
         
         # Expand for parallel trajectories
         if n_parallel > 1:
@@ -1020,7 +1073,9 @@ class GRASPPlanner(BasePlanner):
             if isinstance(trans_obs_0, torch.Tensor):
                 trans_obs_0 = trans_obs_0.repeat_interleave(n_parallel, dim=0)
 
+        print(f"number of states {self.num_virtual_states = }")
         z_state, _ = self._init_states(z_obs_0, z_obs_g, num_virtual_states=self.num_virtual_states)
+        print(f"{z_state.shape = } just after initialization") 
 
         if self.init_states_method == "gaussian_decoder" and self.upsampler is None:
             # Upsampler network: BxTx8x1x1 -> BxTxCx14x14
@@ -1051,6 +1106,7 @@ class GRASPPlanner(BasePlanner):
             self.upsampler.apply(init_weights)
 
         actions = self._init_actions(z_obs_0, actions).to(self.device)
+        print(f"just after initialization, {actions.shape = }")
         actions.requires_grad = True
         n_evals = actions.shape[0]
 
@@ -1143,6 +1199,7 @@ class GRASPPlanner(BasePlanner):
                     # Shape: [num_samples, batch_size, horizon, action_dim]
                     action_samples_flat = actions
                     z_state_expanded = self._expand_z_state(z_state)
+                    print(f"after expanding z_state in the closure function, {z_state_expanded.shape = }")
 
                     # Use the batched next state prediction method from the world model
 
@@ -1322,6 +1379,16 @@ class GRASPPlanner(BasePlanner):
             else:
                 per_action_grad_norms = torch.zeros(self.horizon, device=self.device)
 
+            # Record dense metrics
+            metrics_history["step"].append(iter_idx + 1)
+            metrics_history["loss"].append(float(loss_dict.get("total_loss_plot", loss_dict["loss"].item())))
+            metrics_history["dynamics_loss"].append(float(loss_dict["dynamics_loss"].item()))
+            metrics_history["dynamics_loss_last"].append(float(loss_dict["dynamics_loss_last"].item()))
+            metrics_history["trajectory_push_loss"].append(float(loss_dict["trajectory_push_loss"].item()) if "trajectory_push_loss" in loss_dict else 0.0)
+            metrics_history["z_state_grad_norm"].append(float(z_state_grad_norm))
+            metrics_history["actions_grad_norm"].append(float(actions_grad_norm))
+            metrics_history["per_action_grad_norms"].append(per_action_grad_norms.detach().cpu().clone())
+
 
             # Step scheduler if needed
             if scheduler is not None:
@@ -1396,6 +1463,7 @@ class GRASPPlanner(BasePlanner):
                         lr=self.gd_lr,
                         initial_actions=actions.detach()
                     )
+                metrics_history["gd_loss"].append((iter_idx + 1, float(gd_final_loss)))
                 lambda_lagrangian.data = torch.zeros_like(lambda_lagrangian, device=self.device)
 
                 # Apply accept/reject based on loss improvement (same logic for all cases)
@@ -1421,6 +1489,7 @@ class GRASPPlanner(BasePlanner):
                 if self.gd_accept_reject:
                     if gd_curr_loss <= prev_best_gd_loss:
                         # Accept: update previous best state and actions
+                        print('ACCEPTED') 
                         prev_best_gd_loss = gd_curr_loss
                         prev_best_z_state = z_state.data.clone()
                         prev_best_actions = actions.data.clone()
@@ -1501,10 +1570,39 @@ class GRASPPlanner(BasePlanner):
                 else:
                     actions_to_eval = actions.detach()
 
-                logs, successes, _, _ = self.evaluator.eval_actions(
+                print(f"calling eval_actions routine in evaluator") 
+                logs, successes, e_obses, e_states = self.evaluator.eval_actions(
                     actions_to_eval,
                     filename=f"{self.logging_prefix}_output_{iter_idx+1}",
+                    opt_step=iter_idx,
                 )
+
+                # Record checkpoint for video reconstruction
+                checkpoints_history.append({
+                    "step": iter_idx + 1,
+                    "z_state": z_state.detach().cpu().clone(),
+                    "actions": actions.detach().cpu().clone(),
+                    "z_obs_0": z_obs_0.detach().cpu().clone(),
+                    "z_obs_g": z_obs_g.detach().cpu().clone(),
+                    "e_visuals": e_obses["visual"][:1] if (e_obses is not None and "visual" in e_obses) else None,
+                })
+
+                if "mean_visual_dist" in logs:
+                    metrics_history["mean_visual_dist"].append((iter_idx + 1, float(logs["mean_visual_dist"])))
+                if "mean_state_dist" in logs:
+                    metrics_history["mean_state_dist"].append((iter_idx + 1, float(logs["mean_state_dist"])))
+                elif "mean_distance" in logs:
+                    metrics_history["mean_state_dist"].append((iter_idx + 1, float(logs["mean_distance"])))
+                if "mean_proprio_dist" in logs:
+                    metrics_history["mean_proprio_dist"].append((iter_idx + 1, float(logs["mean_proprio_dist"])))
+                if "mean_imagined_visual_dist" in logs:
+                    metrics_history["mean_imagined_visual_dist"].append((iter_idx + 1, float(logs["mean_imagined_visual_dist"])))
+                if "mean_imagined_proprio_dist" in logs:
+                    metrics_history["mean_imagined_proprio_dist"].append((iter_idx + 1, float(logs["mean_imagined_proprio_dist"])))
+                if "mean_div_visual_emb" in logs:
+                    metrics_history["mean_div_visual_emb"].append((iter_idx + 1, float(logs["mean_div_visual_emb"])))
+                if "mean_div_proprio_emb" in logs:
+                    metrics_history["mean_div_proprio_emb"].append((iter_idx + 1, float(logs["mean_div_proprio_emb"])))
 
                 # Add visualization of optimized states (every 50 steps)
                 if self.evaluator.save_images and self.visualize_states and iter_idx % 50 == 0:
@@ -1565,35 +1663,59 @@ class GRASPPlanner(BasePlanner):
                             img_to_display = (np.clip(img_to_display,-1,1) + 1)/2
                             images_rollout.append(img_to_display)
 
+                        # Extract Env rollout images for the first example
+                        images_env = []
+                        if 'e_obses' in locals() and e_obses is not None and "visual" in e_obses:
+                            e_visuals_eval = self.evaluator.preprocessor.transform_obs_visual(e_obses["visual"])
+                            for t in frame_indices:
+                                env_t = min(int(t * self.evaluator.frameskip), e_visuals_eval.shape[1] - 1)
+                                img_to_display = e_visuals_eval[0, env_t].permute(1, 2, 0).cpu().numpy()
+                                img_to_display = (np.clip(img_to_display, -1, 1) + 1) / 2
+                                images_env.append(img_to_display)
+                        else:
+                            images_env = images_rollout
 
                         # Concatenate images horizontally for each row
                         virtual_row = np.concatenate(images_virtual, axis=1)
                         next_pred_row = np.concatenate(images_next_pred, axis=1)
                         rollout_row = np.concatenate(images_rollout, axis=1)
+                        env_row = np.concatenate(images_env, axis=1)
 
-                        # Create figure with all three rows
-                        total_height = virtual_row.shape[0] + next_pred_row.shape[0] + rollout_row.shape[0] + 80  # 40 pixels spacing between rows
-                        fig, ax = plt.subplots(1, 1, figsize=(virtual_row.shape[1]/50, total_height/50))
-
-                        # Combine rows vertically with spacing
-                        combined_image = np.concatenate([
+                        # Build 2-column x 2-row grid layout:
+                        # Col 1: Virtual States (top), Next Pred (bottom)
+                        # Col 2: WM Rollout (top), Env Rollout (bottom)
+                        col1 = np.concatenate([
                             virtual_row,
                             np.ones((20, virtual_row.shape[1], 3)),
-                            next_pred_row,
-                            np.ones((20, virtual_row.shape[1], 3)),
-                            rollout_row
+                            next_pred_row
                         ], axis=0)
+
+                        col2 = np.concatenate([
+                            rollout_row,
+                            np.ones((20, rollout_row.shape[1], 3)),
+                            env_row
+                        ], axis=0)
+
+                        col_spacing = np.ones((col1.shape[0], 20, 3))
+                        combined_image = np.concatenate([col1, col_spacing, col2], axis=1)
+
+                        fig, ax = plt.subplots(1, 1, figsize=(combined_image.shape[1]/50, combined_image.shape[0]/50))
 
                         ax.imshow(combined_image)
                         ax.set_xlim(0, combined_image.shape[1])
                         ax.set_ylim(combined_image.shape[0], 0)
 
-                        # Add text labels
+                        # Add text labels for Column 1
                         ax.text(10, 15, 'Virtual States', fontsize=12, color='black', weight='bold',
                             bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
                         ax.text(10, virtual_row.shape[0] + 35, 'Next Pred', fontsize=12, color='black', weight='bold',
                             bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
-                        ax.text(10, virtual_row.shape[0] + next_pred_row.shape[0] + 55, 'WM Rollout', fontsize=12, color='black', weight='bold',
+
+                        # Add text labels for Column 2
+                        col2_offset = col1.shape[1] + 20
+                        ax.text(col2_offset + 10, 15, 'WM Rollout', fontsize=12, color='black', weight='bold',
+                            bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+                        ax.text(col2_offset + 10, rollout_row.shape[0] + 35, 'Env Rollout', fontsize=12, color='black', weight='bold',
                             bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
 
                         ax.axis('off')
@@ -1608,7 +1730,7 @@ class GRASPPlanner(BasePlanner):
                         # Add state comparison to logs dict (will be logged together below)
                         logs["state_comparison"] = wandb.Image(
                             buf,
-                            caption=f"Virtual states (top), Next pred (middle), WM rollout (bottom) at iteration {iter_idx}"
+                            caption=f"Col 1: Virtual states & Next pred | Col 2: WM rollout & Env rollout at iteration {iter_idx}"
                         )
 
                     # logs["virtual_states"] = wandb.Image(
@@ -1632,6 +1754,9 @@ class GRASPPlanner(BasePlanner):
                     f"{self.logging_prefix}/z_state_grad_norm": z_state_grad_norm,
                     f"{self.logging_prefix}/actions_grad_norm": actions_grad_norm,
                 })
+                if "trajectory_push_loss" in loss_dict:
+                    logs["trajectory_push_loss"] = loss_dict["trajectory_push_loss"].item()
+                    logs[f"{self.logging_prefix}/trajectory_push_loss"] = loss_dict["trajectory_push_loss"].item()
 
                 # Create per-action gradient norm plot (only if save_images is enabled)
                 if self.evaluator.save_images:
@@ -1683,6 +1808,303 @@ class GRASPPlanner(BasePlanner):
 #                     ).data
 
 
+
+        # Compile optimization process video if checkpoints were saved
+        if len(checkpoints_history) > 0:
+            import cv2
+            print("Compiling optimization process video...")
+            
+            # Add final checkpoint if not already present
+            if checkpoints_history[-1]["step"] != exit_step:
+                checkpoints_history.append({
+                    "step": exit_step,
+                    "z_state": z_state.detach().cpu().clone(),
+                    "actions": actions.detach().cpu().clone(),
+                    "z_obs_0": z_obs_0.detach().cpu().clone(),
+                    "z_obs_g": z_obs_g.detach().cpu().clone(),
+                })
+                
+            video_path = os.path.join(self.saved_folder, "optimization_process.mp4")
+            out_writer = None
+            
+            for ckpt in checkpoints_history:
+                step = ckpt["step"]
+                z_state_val = ckpt["z_state"].to(self.device)
+                actions_val = ckpt["actions"].to(self.device)
+                z_obs_0_val = ckpt["z_obs_0"].to(self.device)
+                z_obs_g_val = ckpt["z_obs_g"].to(self.device)
+                
+                # 1. Reconstruct 3-row trajectory visualization
+                with torch.no_grad():
+                    z_state_expanded_val = self._expand_z_state(z_state_val)
+                    z_state_expanded_val = torch.cat([z_obs_0_val, z_state_expanded_val, z_obs_g_val], dim=1)
+                    
+                    if z_state_expanded_val.shape[1] <= 8:
+                        frame_indices = range(z_state_expanded_val.shape[1])
+                    else:
+                        frame_indices = np.linspace(0, z_state_expanded_val.shape[1]-1, 8, dtype=int)
+                        
+                    z_state_virtual = z_state_expanded_val.detach().clone()[[0]]
+                    obs_decoded_virtual = self.wm.visualize(z_state_virtual[:, frame_indices])
+                    
+                    images_virtual = []
+                    for t in frame_indices:
+                        t_idx = list(frame_indices).index(t)
+                        img_to_display = obs_decoded_virtual[0, t_idx].permute(1, 2, 0).cpu().numpy()
+                        img_to_display = (np.clip(img_to_display, -1, 1) + 1) / 2
+                        images_virtual.append(img_to_display)
+                        
+                    # Reconstruct Next Pred Row
+                    action_samples_flat_val = actions_val.view(-1, self.horizon // (self.num_virtual_states + 1), self.action_dim)
+                    z0_virtual_val = z_state_expanded_val[:, :-1].flatten(0, 1).unsqueeze(1)
+                    _, i_z_obses_val = self.wm.rollout_encoded(z0_virtual_val, action_samples_flat_val)
+                    f_next_state_val = i_z_obses_val[:, [-1]][..., : -self.wm.action_dim].view(
+                        z_obs_0_val.shape[0], self.num_virtual_states+1, *z_state_expanded_val.shape[2:]
+                    )
+                    
+                    z_state_next_pred = z_state_expanded_val.detach().clone()[[0]]
+                    z_state_next_pred[:, 1:] = f_next_state_val[[0]]
+                    obs_decoded_next_pred = self.wm.visualize(z_state_next_pred[:, frame_indices])
+                    
+                    images_next_pred = []
+                    for t in frame_indices:
+                        t_idx = list(frame_indices).index(t)
+                        img_to_display = obs_decoded_next_pred[0, t_idx].permute(1, 2, 0).cpu().numpy()
+                        img_to_display = (np.clip(img_to_display, -1, 1) + 1) / 2
+                        images_next_pred.append(img_to_display)
+                        
+                    # Reconstruct WM Rollout Row
+                    if isinstance(trans_obs_0, dict):
+                        obs_0_for_rollout = trans_obs_0
+                        actions_rollout_val = actions_val.detach()
+                    else:
+                        obs_0_for_rollout = trans_obs_0[[0]]
+                        actions_rollout_val = actions_val.detach()[[0]]
+                        
+                    _, rolled_out_stateactions_val = self.wm.rollout(
+                        obs_0=obs_0_for_rollout,
+                        act=actions_rollout_val,
+                    )
+                    z_state_rollout_val = rolled_out_stateactions_val[..., :-self.wm.action_dim]
+                    obs_decoded_rollout_val = self.wm.visualize(z_state_rollout_val[:, frame_indices])
+                    
+                    images_rollout = []
+                    for t in frame_indices:
+                        t_idx = list(frame_indices).index(t)
+                        img_to_display = obs_decoded_rollout_val[0, t_idx].permute(1, 2, 0).cpu().numpy()
+                        img_to_display = (np.clip(img_to_display, -1, 1) + 1) / 2
+                        images_rollout.append(img_to_display)
+                        
+                    # Reconstruct Env Rollout Row
+                    images_env = []
+                    if "e_visuals" in ckpt and ckpt["e_visuals"] is not None:
+                        e_visuals_val = self.evaluator.preprocessor.transform_obs_visual(ckpt["e_visuals"])
+                    elif self.evaluator is not None and hasattr(self.evaluator, "env"):
+                        from einops import rearrange
+                        exec_actions_val = rearrange(actions_val.cpu(), "b t (f d) -> b (t f) d", f=self.evaluator.frameskip)
+                        exec_actions_val = self.evaluator.preprocessor.denormalize_actions(exec_actions_val).numpy()
+                        e_obses_val, _ = self.evaluator.env.rollout(self.evaluator.seed, self.evaluator.state_0, exec_actions_val)
+                        e_visuals_val = self.evaluator.preprocessor.transform_obs_visual(e_obses_val["visual"])
+                    else:
+                        e_visuals_val = None
+
+                    if e_visuals_val is not None:
+                        for t in frame_indices:
+                            env_t = min(int(t * self.evaluator.frameskip), e_visuals_val.shape[1] - 1)
+                            img_to_display = e_visuals_val[0, env_t].permute(1, 2, 0).cpu().numpy()
+                            img_to_display = (np.clip(img_to_display, -1, 1) + 1) / 2
+                            images_env.append(img_to_display)
+                    else:
+                        images_env = images_rollout
+
+                    # Concatenate images horizontally for each row
+                    virtual_row = np.concatenate(images_virtual, axis=1)
+                    next_pred_row = np.concatenate(images_next_pred, axis=1)
+                    rollout_row = np.concatenate(images_rollout, axis=1)
+                    env_row = np.concatenate(images_env, axis=1)
+
+                    # Build Option 2 layout: 2 Columns x 2 Rows
+                    col1 = np.concatenate([
+                        virtual_row,
+                        np.ones((20, virtual_row.shape[1], 3)),
+                        next_pred_row
+                    ], axis=0)
+
+                    col2 = np.concatenate([
+                        rollout_row,
+                        np.ones((20, rollout_row.shape[1], 3)),
+                        env_row
+                    ], axis=0)
+
+                    col_spacing = np.ones((col1.shape[0], 20, 3))
+                    combined_image = np.concatenate([col1, col_spacing, col2], axis=1)
+
+                # 2. Build multi-subplot matplotlib figure layout
+                fig = plt.figure(figsize=(24, 18), dpi=100)
+                gs = fig.add_gridspec(4, 6, height_ratios=[1.2, 1, 1, 1], wspace=0.35, hspace=0.35)
+                
+                # Trajectory plot
+                ax_traj = fig.add_subplot(gs[0, :])
+                ax_traj.imshow(combined_image)
+                ax_traj.set_xlim(0, combined_image.shape[1])
+                ax_traj.set_ylim(combined_image.shape[0], 0)
+                
+                # Column 1 Labels
+                ax_traj.text(10, 15, 'Virtual States', fontsize=14, color='black', weight='bold', bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+                ax_traj.text(10, virtual_row.shape[0] + 35, 'Next Pred', fontsize=14, color='black', weight='bold', bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+                
+                # Column 2 Labels
+                col2_offset = col1.shape[1] + 20
+                ax_traj.text(col2_offset + 10, 15, 'WM Rollout', fontsize=14, color='black', weight='bold', bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+                ax_traj.text(col2_offset + 10, rollout_row.shape[0] + 35, 'Env Rollout', fontsize=14, color='black', weight='bold', bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+                
+                ax_traj.axis('off')
+                ax_traj.set_title(f"Trajectory Visualization at Optimization Step {step}", fontsize=16, weight='bold')
+                
+                # Filter dense metrics
+                steps_dense = [s for s in metrics_history["step"] if s <= step]
+                idx_dense = len(steps_dense)
+                
+                # Subplot 1: Core Optimization Losses
+                ax_loss = fig.add_subplot(gs[1, 0:3])
+                if idx_dense > 0:
+                    ax_loss.plot(steps_dense, metrics_history["loss"][:idx_dense], label="Total Loss", color="#1f77b4", linewidth=2)
+                    ax_loss.plot(steps_dense, metrics_history["dynamics_loss"][:idx_dense], label="Dynamics Loss", color="#ff7f0e", linewidth=1.5)
+                    ax_loss.plot(steps_dense, metrics_history["dynamics_loss_last"][:idx_dense], label="Dynamics Loss Last", color="#2ca02c", linewidth=1.5, linestyle="--")
+                    if any(v > 0 for v in metrics_history["trajectory_push_loss"]):
+                        ax_loss.plot(steps_dense, metrics_history["trajectory_push_loss"][:idx_dense], label="Push Loss", color="#d62728", linewidth=1.5)
+                # Plot gd_loss
+                gd_steps = [s for s, v in metrics_history["gd_loss"] if s <= step]
+                gd_vals = [v for s, v in metrics_history["gd_loss"] if s <= step]
+                if gd_steps:
+                    ax_loss.plot(gd_steps, gd_vals, label="GD Refinement Loss", color="#9467bd", marker="o", markersize=6, linewidth=1.5)
+                ax_loss.set_xlim(0, self.opt_steps)
+                ax_loss.set_yscale('log')
+                ax_loss.set_xlabel("Optimization Step", fontsize=12)
+                ax_loss.set_ylabel("Loss (log scale)", fontsize=12)
+                ax_loss.set_title("Optimization Losses", fontsize=14, weight='bold')
+                ax_loss.grid(True, which="both", linestyle=":", alpha=0.5)
+                ax_loss.legend(loc="upper right", framealpha=0.8)
+                
+                # Subplot 2: Gradient Norms
+                ax_grad = fig.add_subplot(gs[1, 3:6])
+                if idx_dense > 0:
+                    ax_grad.plot(steps_dense, metrics_history["z_state_grad_norm"][:idx_dense], label="State Grad Norm", color="#e377c2", linewidth=2)
+                    ax_grad.plot(steps_dense, metrics_history["actions_grad_norm"][:idx_dense], label="Action Grad Norm", color="#17becf", linewidth=2)
+                ax_grad.set_xlim(0, self.opt_steps)
+                ax_grad.set_yscale('log')
+                ax_grad.set_xlabel("Optimization Step", fontsize=12)
+                ax_grad.set_ylabel("Gradient Norm (log scale)", fontsize=12)
+                ax_grad.set_title("Parameter Gradient Norms", fontsize=14, weight='bold')
+                ax_grad.grid(True, which="both", linestyle=":", alpha=0.5)
+                ax_grad.legend(loc="upper right", framealpha=0.8)
+                
+                # Subplot 3: Rollout Distances - Visual Dist to Goal
+                ax_vdist = fig.add_subplot(gs[2, 0:2])
+                m_steps = [s for s, v in metrics_history["mean_visual_dist"] if s <= step]
+                m_vals = [v for s, v in metrics_history["mean_visual_dist"] if s <= step]
+                if m_steps:
+                    ax_vdist.plot(m_steps, m_vals, label="Visual Dist to Goal", color="#bcbd22", marker="s", markersize=5, linewidth=2)
+                ax_vdist.set_xlim(0, self.opt_steps)
+                ax_vdist.set_xlabel("Optimization Step", fontsize=12)
+                ax_vdist.set_ylabel("Distance (Euclidean)", fontsize=12)
+                ax_vdist.set_title("Visual Dist to Goal (Rollout)", fontsize=14, weight='bold')
+                ax_vdist.grid(True, linestyle=":", alpha=0.5)
+                ax_vdist.legend(loc="upper right", framealpha=0.8)
+
+                # Subplot 4: Rollout Distances - State Dist to Goal
+                ax_sdist = fig.add_subplot(gs[2, 2:4])
+                m_steps = [s for s, v in metrics_history["mean_state_dist"] if s <= step]
+                m_vals = [v for s, v in metrics_history["mean_state_dist"] if s <= step]
+                if m_steps:
+                    ax_sdist.plot(m_steps, m_vals, label="State Dist to Goal", color="#8c564b", marker="s", markersize=5, linewidth=2)
+                ax_sdist.set_xlim(0, self.opt_steps)
+                ax_sdist.set_xlabel("Optimization Step", fontsize=12)
+                ax_sdist.set_ylabel("Distance (Euclidean)", fontsize=12)
+                ax_sdist.set_title("State Dist to Goal (Rollout)", fontsize=14, weight='bold')
+                ax_sdist.grid(True, linestyle=":", alpha=0.5)
+                ax_sdist.legend(loc="upper right", framealpha=0.8)
+
+                # Subplot 5: Rollout Distances - Proprio Dist to Goal
+                ax_pdist = fig.add_subplot(gs[2, 4:6])
+                m_steps = [s for s, v in metrics_history["mean_proprio_dist"] if s <= step]
+                m_vals = [v for s, v in metrics_history["mean_proprio_dist"] if s <= step]
+                if m_steps:
+                    ax_pdist.plot(m_steps, m_vals, label="Proprio Dist to Goal", color="#7f7f7f", marker="s", markersize=5, linewidth=2)
+                ax_pdist.set_xlim(0, self.opt_steps)
+                ax_pdist.set_xlabel("Optimization Step", fontsize=12)
+                ax_pdist.set_ylabel("Distance (Euclidean)", fontsize=12)
+                ax_pdist.set_title("Proprio Dist to Goal (Rollout)", fontsize=14, weight='bold')
+                ax_pdist.grid(True, linestyle=":", alpha=0.5)
+                ax_pdist.legend(loc="upper right", framealpha=0.8)
+                
+                # Subplot 6: Visual Latent Space Metrics
+                ax_vlatent = fig.add_subplot(gs[3, 0:2])
+                for m_name, label, color, style in [
+                    ("mean_imagined_visual_dist", "Imagined Visual Dist", "#1f77b4", "-"),
+                    ("mean_div_visual_emb", "Div Visual Emb", "#2ca02c", "--")
+                ]:
+                    m_steps = [s for s, v in metrics_history[m_name] if s <= step]
+                    m_vals = [v for s, v in metrics_history[m_name] if s <= step]
+                    if m_steps:
+                        ax_vlatent.plot(m_steps, m_vals, label=label, color=color, linestyle=style, marker="o", markersize=4, linewidth=1.5)
+                ax_vlatent.set_xlim(0, self.opt_steps)
+                ax_vlatent.set_xlabel("Optimization Step", fontsize=12)
+                ax_vlatent.set_ylabel("Latent Distance / Divergence", fontsize=12)
+                ax_vlatent.set_title("Visual Latent Space Metrics", fontsize=14, weight='bold')
+                ax_vlatent.grid(True, linestyle=":", alpha=0.5)
+                ax_vlatent.legend(loc="upper right", framealpha=0.8, fontsize=8)
+
+                # Subplot 7: Proprio Latent Space Metrics
+                ax_platent = fig.add_subplot(gs[3, 2:4])
+                for m_name, label, color, style in [
+                    ("mean_imagined_proprio_dist", "Imagined Proprio Dist", "#ff7f0e", "-"),
+                    ("mean_div_proprio_emb", "Div Proprio Emb", "#d62728", "--")
+                ]:
+                    m_steps = [s for s, v in metrics_history[m_name] if s <= step]
+                    m_vals = [v for s, v in metrics_history[m_name] if s <= step]
+                    if m_steps:
+                        ax_platent.plot(m_steps, m_vals, label=label, color=color, linestyle=style, marker="o", markersize=4, linewidth=1.5)
+                ax_platent.set_xlim(0, self.opt_steps)
+                ax_platent.set_xlabel("Optimization Step", fontsize=12)
+                ax_platent.set_ylabel("Latent Distance / Divergence", fontsize=12)
+                ax_platent.set_title("Proprio Latent Space Metrics", fontsize=14, weight='bold')
+                ax_platent.grid(True, linestyle=":", alpha=0.5)
+                ax_platent.legend(loc="upper right", framealpha=0.8, fontsize=8)
+                
+                # Subplot 8: Per-Action Gradient Norms (Bar Chart)
+                ax_per_act = fig.add_subplot(gs[3, 4:6])
+                if idx_dense > 0:
+                    curr_grad_norms = metrics_history["per_action_grad_norms"][idx_dense - 1]
+                    if hasattr(curr_grad_norms, "cpu"):
+                        curr_grad_norms = curr_grad_norms.cpu().numpy()
+                    ax_per_act.bar(range(self.horizon), curr_grad_norms, color="#e377c2", alpha=0.8, edgecolor="black")
+                ax_per_act.set_xlabel("Action Index (time step)", fontsize=12)
+                ax_per_act.set_ylabel("Gradient Norm", fontsize=12)
+                ax_per_act.set_title(f"Action Gradients at Step {step}", fontsize=14, weight='bold')
+                ax_per_act.set_xticks(range(0, self.horizon, max(1, self.horizon // 5)))
+                ax_per_act.grid(True, axis="y", linestyle=":", alpha=0.5)
+
+                fig.subplots_adjust(left=0.04, right=0.96, top=0.94, bottom=0.04, wspace=0.3, hspace=0.3)
+                
+                # Render to opencv frame
+                fig.canvas.draw()
+                frame_buf = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
+                frame_buf = frame_buf.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+                frame_bgr = cv2.cvtColor(frame_buf, cv2.COLOR_RGB2BGR)
+                plt.close(fig)
+                
+                # Initialize VideoWriter on the first frame
+                if out_writer is None:
+                    h, w, _ = frame_bgr.shape
+                    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                    out_writer = cv2.VideoWriter(video_path, fourcc, 1.0, (w, h))
+                    
+                out_writer.write(frame_bgr)
+                
+            if out_writer is not None:
+                out_writer.release()
+                print(f"Saved optimization process video to {video_path}")
 
         # Store planning stats for access by plan.py
         self.exit_step = exit_step

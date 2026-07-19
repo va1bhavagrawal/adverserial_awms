@@ -113,6 +113,7 @@ class Trainer:
                     config=wandb_dict,
                     id=wandb_run_id,
                     resume="allow",
+                    entity="adverserial_awms",
                 )
             else:
                 self.wandb_run = wandb.init(
@@ -120,6 +121,7 @@ class Trainer:
                     config=wandb_dict,
                     id=wandb_run_id,
                     resume="allow",
+                    entity="adverserial_awms",
                 )
             OmegaConf.set_struct(cfg, False)
             cfg.wandb_run_id = self.wandb_run.id

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import json
+import time 
 import logging
 import pickle
 import random
@@ -105,7 +106,7 @@ def launch_plan_jobs(
                 }
             )
             cfg_dict["saved_folder"] = subdir_path
-            cfg_dict["wandb_logging"] = False  # don't init wandb
+            cfg_dict["wandb_logging"] = True # don't init wandb
             job = executor.submit(planning_main_in_dir, subdir_path, cfg_dict)
             jobs.append((epoch, subdir_name, job))
             log.info(
@@ -306,6 +307,10 @@ class PlanWorkspace:
                 n_plot_samples=self.cfg_dict["n_plot_samples"],
                 save_images=self.save_images,
             )
+        
+        self.evaluator.model_name = self.cfg_dict.get("model_name")
+        self.evaluator.model_epoch = self.cfg_dict.get("model_epoch")
+        self.evaluator.ckpt_base_path = self.cfg_dict.get("ckpt_base_path")
 
     def _ensure_wandb_run(self) -> None:
         """Ensure that a wandb run object is always available."""
@@ -335,6 +340,8 @@ class PlanWorkspace:
             wandb_run=self.wandb_run,
             log_filename=self.log_filename,
             saved_folder=self.cfg_dict["saved_folder"],
+            push_trajectory_path=self.cfg_dict.get("push_trajectory_path", None),
+            push_weight=self.cfg_dict.get("push_weight", 1.0),
         )
 
         # Optional: assume planning horizon equals goal horizon
@@ -568,6 +575,14 @@ class PlanWorkspace:
             obs_g=self.obs_g,
             actions=actions_init,
         )
+
+        # Save optimized trajectory as a pkl file
+        import pickle
+        traj_path = os.path.join(self.cfg_dict["saved_folder"], "optimized_trajectory.pkl")
+        with open(traj_path, "wb") as f:
+            pickle.dump(actions.detach().cpu().numpy(), f)
+        print(f"Saved optimized trajectory to {traj_path}")
+
         logs, successes, _, e_states_all = self.evaluator.eval_actions(
             actions.detach(), action_len, save_video=self.save_images, filename="output_final"
         )
@@ -601,6 +616,67 @@ class PlanWorkspace:
         }
         with open(self.log_filename, "a") as file:
             file.write(json.dumps(logs_entry) + "\n")
+
+        # Compile all plan_0_output_*.png files into an optimization video
+        if self.save_images:
+            try:
+                import re
+                import imageio
+                from pathlib import Path
+                
+                saved_dir = Path(self.cfg_dict["saved_folder"])
+                # Find all plan_0_output_*.png files
+                png_files = []
+                logging_prefix = getattr(self.planner, "logging_prefix", "plan_0")
+                pattern = re.compile(rf"{logging_prefix}_output_(\d+)\.png")
+                for f in saved_dir.glob(f"{logging_prefix}_output_*.png"):
+                    match = pattern.match(f.name)
+                    if match:
+                        step_idx = int(match.group(1))
+                        png_files.append((step_idx, f))
+                
+                if png_files:
+                    # Sort files numerically by step index
+                    png_files.sort(key=lambda x: x[0])
+                    video_name = f"{logging_prefix}_optimization.mp4"
+                    video_path = saved_dir / video_name
+                    print(f"Creating plan optimization video with {len(png_files)} frames at {video_path}...")
+                    
+                    writer = imageio.get_writer(str(video_path), fps=10)
+                    for step_idx, filepath in png_files:
+                        img = imageio.imread(str(filepath))
+                        try:
+                            from PIL import Image, ImageDraw, ImageFont
+                            pil_img = Image.fromarray(img)
+                            draw = ImageDraw.Draw(pil_img)
+                            text = f"Step: {step_idx}"
+                            try:
+                                font = ImageFont.load_default(size=20)
+                            except TypeError:
+                                font = ImageFont.load_default()
+                            
+                            try:
+                                bbox = draw.textbbox((0, 0), text, font=font)
+                                text_w = bbox[2] - bbox[0]
+                                text_h = bbox[3] - bbox[1]
+                            except AttributeError:
+                                text_w, text_h = draw.textsize(text, font=font)
+                            
+                            margin = 5
+                            box_w = text_w + 2 * margin
+                            box_h = text_h + 2 * margin
+                            box_coords = [10, 10, 10 + box_w, 10 + box_h]
+                            draw.rectangle(box_coords, fill=(0, 0, 0, 180))
+                            draw.text((10 + margin, 10 + margin), text, fill=(255, 255, 255), font=font)
+                            img = np.array(pil_img)
+                        except Exception as draw_err:
+                            print(f"Warning: Failed to draw label on frame {step_idx}: {draw_err}")
+                        writer.append_data(img)
+                    writer.close()
+                    print("Plan optimization video saved successfully!")
+            except Exception as e:
+                print(f"Error compiling optimization video: {e}")
+
         return logs
 
 
@@ -609,7 +685,9 @@ def load_ckpt(snapshot_path, device):
     # This is needed for old checkpoints that saved full model objects
     try:
         torch.hub._validate_not_a_forked_repo = lambda a, b, c: True
-        _ = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", source="github", force_reload=False)
+        # _ = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", source="github", force_reload=False)
+        _ = torch.hub.load("facebookresearch/dinov2:b48308a", "dinov2_vits14", source="github", force_reload=False)
+
     except Exception as e:
         log.warning(f"Could not pre-load dinov2 from torch.hub: {e}")
 
@@ -763,13 +841,19 @@ def planning_main(cfg_dict):
     output_dir = cfg_dict["saved_folder"]
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     if cfg_dict["wandb_logging"]:
+        run_name_arg = cfg_dict.get("run_name")
+        if run_name_arg is not None and str(run_name_arg).strip() != "" and str(run_name_arg).lower() != "none":
+            final_run_name = f"{cfg_dict['seed']}_{run_name_arg}"
+        else:
+            final_run_name = os.path.basename(output_dir)
         wandb_run = wandb.init(
-            project=f"plan_{cfg_dict['planner']['name']}", config=cfg_dict
+            project="trajectory_push", name=final_run_name, config=cfg_dict, entity="adverserial_awms"
         )
-        wandb.run.name = "{}".format(output_dir.split("plan_outputs/")[-1])
+        print(f"init-ed the wandb run with name: {final_run_name}")
     else:
         wandb_run = None
-
+        print(f"did not init the wandb run") 
+    time.sleep(5) 
     ckpt_base_path = cfg_dict["ckpt_base_path"]
 
     model_name = cfg_dict['model_name']
@@ -827,6 +911,9 @@ def planning_main(cfg_dict):
         dset.proprio_std = np.ones(0)
         dset.transform = None
     else:
+        print(f"{model_cfg.env.dataset = }")
+        print(f"{model_cfg.num_pred = }")
+        print(f"{model_cfg.frameskip = }")
         _, dset = hydra.utils.call(
             model_cfg.env.dataset,
             num_hist=model_cfg.num_hist,
@@ -901,7 +988,7 @@ def main(cfg: OmegaConf):
         cfg["saved_folder"] = os.getcwd()
         log.info(f"Planning result saved dir: {cfg['saved_folder']}")
     cfg_dict = cfg_to_dict(cfg)
-    cfg_dict["wandb_logging"] = True
+    cfg_dict["wandb_logging"] = True 
     planning_main(cfg_dict)
 
 
